@@ -25,18 +25,21 @@ def rounded_top_rect(rect, r):
 
 
 class MonthlyBarChart(QWidget):
-    """data: [('1405/07', value)] — زمان از چپ به راست."""
+    """data: [('1405/07', value)] یا انباشته: [('1405/07', {سری: مقدار})] با series = [(سری، نام، رنگ تم)]."""
 
     def __init__(self, unit="ریال", parent=None):
         super().__init__(parent)
         self.data, self.unit, self.hover = [], unit, -1
+        self.series, self.parts = [], {}
         self.setMouseTracking(True)
         self.setMinimumHeight(240)
         self.setLayoutDirection(Qt.LeftToRight)
         self._bars = []
 
-    def set_data(self, data):
-        self.data = data
+    def set_data(self, data, series=None):
+        self.series = series or []
+        self.parts = {k: v for k, v in data if isinstance(v, dict)}
+        self.data = [(k, sum(v.values()) if isinstance(v, dict) else v) for k, v in data]
         self.hover = -1
         self.update()
 
@@ -86,7 +89,25 @@ class MonthlyBarChart(QWidget):
             bh = plot.height() * v / top_v
             rect = QRectF(x, plot.bottom() - bh, bw, bh)
             self._bars.append(QRectF(sx, plot.top(), slot, plot.height() + bottom))
-            if v > 0:
+            if v > 0 and self.series and key in self.parts:
+                # انباشته: از پایین به بالا به ترتیب سری‌ها؛ فقط سر قطعه‌ی آخر گرد
+                p.setPen(Qt.NoPen)
+                y0 = plot.bottom()
+                colors = {sk: cl for sk, _, cl in self.series}
+                segs = [(sk, self.parts[key].get(sk, 0)) for sk, _, _ in self.series if self.parts[key].get(sk, 0) > 0]
+                for j, (sk, sv) in enumerate(segs):
+                    sh = plot.height() * sv / top_v
+                    col = QColor(c[colors[sk]])
+                    if self.hover not in (-1, i):
+                        col.setAlphaF(0.35)
+                    p.setBrush(col)
+                    r2 = QRectF(x, y0 - sh, bw, sh)
+                    if j == len(segs) - 1:
+                        p.drawPath(rounded_top_rect(r2, 4))
+                    else:
+                        p.drawRect(r2)
+                    y0 -= sh
+            elif v > 0:
                 p.setPen(Qt.NoPen)
                 p.setBrush(QColor(c["chart"]) if self.hover in (-1, i) else QColor(c["chart_soft"]))
                 p.drawPath(rounded_top_rect(rect, 4))
@@ -115,8 +136,12 @@ class MonthlyBarChart(QWidget):
             self.update()
             if idx >= 0:
                 key, v = self.data[idx]
-                QToolTip.showText(e.globalPosition().toPoint(),
-                                  f"{self.month_label(key)} {key.split('/')[0]}\n{fmt_int(v)} {self.unit}", self)
+                lines = [f"{self.month_label(key)} {key.split('/')[0]}", f"{fmt_int(v)} {self.unit}"]
+                for sk, name, _ in self.series:
+                    sv = self.parts.get(key, {}).get(sk, 0)
+                    if sv:
+                        lines.append(f"{name}: {fmt_int(sv)} {self.unit}")
+                QToolTip.showText(e.globalPosition().toPoint(), "\n".join(lines), self)
             else:
                 QToolTip.hideText()
 

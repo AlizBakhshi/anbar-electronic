@@ -36,15 +36,18 @@ CREATE TABLE IF NOT EXISTS transactions (
     source TEXT,
     created_at TEXT
 );
-CREATE TABLE IF NOT EXISTS lion_orders (
+CREATE TABLE IF NOT EXISTS lion_orders (     -- سفارش‌های همه‌ی فروشنده‌ها (نام جدول از نسخه‌ی اول مانده)
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    order_code TEXT NOT NULL UNIQUE,
+    supplier TEXT NOT NULL DEFAULT 'lion',
+    order_code TEXT NOT NULL,
     order_date TEXT,
     status TEXT,
     total TEXT,
     url TEXT,
     added_to_stock INTEGER NOT NULL DEFAULT 0,
-    imported_at TEXT
+    imported_at TEXT,
+    order_ts TEXT,
+    UNIQUE(supplier, order_code)
 );
 CREATE TABLE IF NOT EXISTS lion_order_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -56,6 +59,21 @@ CREATE TABLE IF NOT EXISTS lion_order_items (
     total_price REAL,
     link TEXT
 );
+CREATE TABLE IF NOT EXISTS part_offers (     -- قیمت و موجودی هر قطعه در هر فروشگاه
+    part_id INTEGER NOT NULL REFERENCES parts(id) ON DELETE CASCADE,
+    supplier TEXT NOT NULL,
+    url TEXT,
+    supplier_pn TEXT,
+    price REAL,
+    moq INTEGER,
+    stock INTEGER,                    -- NULL = نامشخص، -1 = موجود (بدون عدد)، 0 = ناموجود
+    tiers TEXT,                       -- JSON: [[تعداد, قیمت], …]
+    exact INTEGER NOT NULL DEFAULT 1,
+    fetched_at TEXT,
+    PRIMARY KEY(part_id, supplier)
+);
+CREATE TABLE IF NOT EXISTS bom_aliases (key TEXT PRIMARY KEY, part_number TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS order_aliases (key TEXT PRIMARY KEY, part_number TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT
@@ -145,6 +163,8 @@ CREATE INDEX IF NOT EXISTS ix_loc_drawer ON part_locations(drawer_id);
 """
 
 SUPPLIER_LION = "لیون الکترونیک"
+SUPPLIER_NAMES = {"lion": "لیون الکترونیک", "skytech": "اسکای‌تک", "javan": "جوان الکترونیک"}
+SUPPLIER_SHORT = {"lion": "لیون", "skytech": "اسکای‌تک", "javan": "جوان"}
 ORDER_PENDING, ORDER_IN_STOCK, ORDER_IGNORED = 0, 1, 2
 
 
@@ -217,6 +237,9 @@ class Database:
                 self.conn.execute(f"ALTER TABLE parts ADD COLUMN {col} {typ}")
                 if col == "purchase_link":
                     self.conn.execute("UPDATE parts SET purchase_link = link WHERE COALESCE(link,'') != ''")
+        if "buy_supplier" not in self._columns("bom_items"):
+            # فروشگاهی که کاربر برای خرید کمبود همین ردیفِ همین پروژه انتخاب کرده (خالی = پیش‌فرض)
+            self.conn.execute("ALTER TABLE bom_items ADD COLUMN buy_supplier TEXT")
         cab_cols = self._columns("cabinets")
         for col, typ in [("pos_x", "REAL"), ("pos_y", "REAL"), ("kind", "TEXT NOT NULL DEFAULT 'drawers'"),
                          ("area_id", "INTEGER"), ("color", "TEXT")]:
@@ -241,6 +264,8 @@ class Database:
                 self.recompute_stock_chain(pid, commit=False)
         if "cart_at" not in self._columns("shopping"):
             self.conn.execute("ALTER TABLE shopping ADD COLUMN cart_at TEXT")
+        if "supplier" not in self._columns("shopping"):   # فروشگاهی که کاربر برای خرید این قلم انتخاب کرده
+            self.conn.execute("ALTER TABLE shopping ADD COLUMN supplier TEXT")
         if "description" not in self._columns("lion_order_items"):
             self.conn.execute("ALTER TABLE lion_order_items ADD COLUMN description TEXT")
             self.conn.execute("UPDATE lion_order_items SET description = name")
@@ -248,6 +273,10 @@ class Database:
             self.conn.execute("ALTER TABLE lion_orders ADD COLUMN order_ts TEXT")
             for r in self.conn.execute("SELECT id, order_date FROM lion_orders").fetchall():
                 self.conn.execute("UPDATE lion_orders SET order_ts=? WHERE id=?", (jalali_to_greg(r["order_date"]), r["id"]))
+        if "supplier" not in self._columns("lion_orders"):
+            self._rebuild_orders_table()
+        if "part_id" not in self._columns("lion_order_items"):   # قطعه‌ی انباری که این قلم وارد آن شد
+            self.conn.execute("ALTER TABLE lion_order_items ADD COLUMN part_id INTEGER")
         # تاریخچه‌ی قیمت را یک‌بار از سفارش‌های واردشده بساز
         if self.conn.execute("SELECT COUNT(*) FROM price_history").fetchone()[0] == 0:
             self.conn.execute("""
@@ -256,6 +285,31 @@ class Database:
                 FROM lion_order_items i JOIN lion_orders o ON o.id = i.order_id
                 JOIN parts p ON p.part_number = i.part_number COLLATE NOCASE
                 WHERE o.added_to_stock = 1 AND i.unit_price > 0""")
+
+    def _rebuild_orders_table(self):
+        """نسخه‌های قبل: شماره سفارش به‌تنهایی یکتا بود؛ حالا (فروشنده، شماره). اقلام و شناسه‌ها حفظ می‌شوند."""
+        self.conn.commit()
+        self.conn.execute("PRAGMA foreign_keys = OFF")   # وگرنه حذف جدول قدیمی، اقلام سفارش‌ها را هم پاک می‌کند
+        try:
+            self.conn.executescript("""
+                BEGIN;
+                CREATE TABLE lion_orders_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    supplier TEXT NOT NULL DEFAULT 'lion',
+                    order_code TEXT NOT NULL,
+                    order_date TEXT, status TEXT, total TEXT, url TEXT,
+                    added_to_stock INTEGER NOT NULL DEFAULT 0,
+                    imported_at TEXT, order_ts TEXT,
+                    UNIQUE(supplier, order_code));
+                INSERT INTO lion_orders_new(id, supplier, order_code, order_date, status, total, url, added_to_stock,
+                                            imported_at, order_ts)
+                    SELECT id, 'lion', order_code, order_date, status, total, url, added_to_stock, imported_at, order_ts
+                    FROM lion_orders;
+                DROP TABLE lion_orders;
+                ALTER TABLE lion_orders_new RENAME TO lion_orders;
+                COMMIT;""")
+        finally:
+            self.conn.execute("PRAGMA foreign_keys = ON")
 
     # ================================================================ settings
     def get_setting(self, key, default=""):
@@ -419,7 +473,7 @@ class Database:
         p = self.get_part(part_id)
         if not p or p["part_number"] == new_pn:
             return
-        for table in ("bom_items", "shopping"):
+        for table in ("bom_items", "shopping", "bom_aliases", "order_aliases"):
             self.conn.execute(f"UPDATE {table} SET part_number=? WHERE part_number=? COLLATE NOCASE",
                               (new_pn, p["part_number"]))
         self.conn.execute("UPDATE parts SET part_number=?, updated_at=? WHERE id=?", (new_pn, now(), part_id))
@@ -436,7 +490,11 @@ class Database:
                   "SELECT ?, drawer_id, comp FROM part_locations WHERE part_id=?", (dst_id, src_id))
         c.execute("UPDATE transactions SET part_id=? WHERE part_id=?", (dst_id, src_id))
         c.execute("UPDATE price_history SET part_id=? WHERE part_id=?", (dst_id, src_id))
-        for table in ("bom_items", "shopping"):
+        # قیمت فروشگاه‌ها (اگر dst برای آن فروشگاه ندارد) و اقلام سفارشی که وارد src شده بودند (برای «لغو ورود»)
+        c.execute("INSERT OR IGNORE INTO part_offers SELECT ?, supplier, url, supplier_pn, price, moq, stock, tiers, "
+                  "exact, fetched_at FROM part_offers WHERE part_id=?", (dst_id, src_id))
+        c.execute("UPDATE lion_order_items SET part_id=? WHERE part_id=?", (dst_id, src_id))
+        for table in ("bom_items", "shopping", "bom_aliases", "order_aliases"):
             c.execute(f"UPDATE {table} SET part_number=? WHERE part_number=? COLLATE NOCASE",
                       (dst["part_number"], src["part_number"]))
         upd = {"quantity": (dst["quantity"] or 0) + (src["quantity"] or 0),
@@ -497,11 +555,14 @@ class Database:
         return self.q(sql)
 
     def apply_product_info(self, part_id, info, update_price=False):
-        """اطلاعات صفحه‌ی محصول لیون را روی قطعه می‌نشاند (فقط فیلدهای خالی را پر می‌کند، به‌جز دیتاشیت/مشخصات)."""
+        """اطلاعات صفحه‌ی محصول (لیون، اسکای‌تک یا جوان) را روی قطعه می‌نشاند
+        (فقط فیلدهای خالی را پر می‌کند، به‌جز دیتاشیت/مشخصات). دسته‌بندی فقط از لیون."""
         p = self.get_part(part_id)
         if not p:
             return
-        if info.get("categories"):
+        sup = info.get("supplier", "lion")
+        self.save_offer(part_id, sup, info)
+        if info.get("categories") and sup == "lion":
             self.upsert_categories(info["categories"])
         upd = {"enriched_at": now()}
         if info.get("category_id") and not p["category_id"]:
@@ -512,21 +573,70 @@ class Database:
         if info.get("datasheet"):
             upd["datasheet"] = info["datasheet"]
         if info.get("specs"):
-            upd["specs"] = json.dumps(info["specs"], ensure_ascii=False)
+            specs = info["specs"]
+            if sup != "lion" and p["specs"]:   # مشخصات لیون (اگر هست) با اطلاعات این فروشگاه کامل می‌شود
+                try:
+                    specs = {**json.loads(p["specs"]), **specs}
+                except ValueError:
+                    pass
+            upd["specs"] = json.dumps(specs, ensure_ascii=False)
         if info.get("lion_id"):
             upd["lion_id"] = info["lion_id"]
         if info.get("url") and not (p["purchase_link"] or "").startswith("http"):
             upd["purchase_link"] = info["url"]
-        if info.get("image"):
+        if info.get("image") and (sup == "lion" or not p["image_url"]):
             upd["image_url"] = info["image"]
-        if info.get("price_tiers"):
+        if info.get("price_tiers") and sup == "lion":
             upd["lion_moq"] = int(info["price_tiers"][0][0])
         price = info.get("price")
         if price and (update_price or not p["unit_price"]):
             if float(p["unit_price"] or 0) != float(price):
                 upd["unit_price"] = price
-                self.add_price(part_id, price, "lion_site", "قیمت سایت (۱ عدد)")
+                self.add_price(part_id, price, f"{sup}_site", f"قیمت سایت {SUPPLIER_SHORT.get(sup, sup)} (۱ عدد)")
         self.update_part_fields(part_id, **upd)
+
+    # ================================================================ قیمت و موجودی فروشگاه‌ها
+    def save_offer(self, part_id, supplier, info, exact=True):
+        if not info.get("url"):
+            return
+        tiers = info.get("price_tiers") or []
+        stock = info.get("stock", info.get("lion_stock"))
+        if stock is None and "in_stock" in info:
+            stock = -1 if info["in_stock"] else 0
+        self.conn.execute(
+            "INSERT OR REPLACE INTO part_offers(part_id, supplier, url, supplier_pn, price, moq, stock, tiers, exact, fetched_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (part_id, supplier, info["url"], info.get("supplier_pn") or info.get("part_number") or "",
+             info.get("price"), int(tiers[0][0]) if tiers else None, stock,
+             json.dumps([[int(q), p] for q, p in tiers]), 1 if exact else 0, now()))
+        self.conn.commit()
+
+    def offers(self, part_id):
+        return self.q("SELECT * FROM part_offers WHERE part_id=?", (part_id,))
+
+    def offers_map(self):
+        """{part_id: {supplier: row}} برای جدول‌ها (یک کوئری)."""
+        out = {}
+        for r in self.q("SELECT * FROM part_offers"):
+            out.setdefault(r["part_id"], {})[r["supplier"]] = r
+        return out
+
+    def delete_offer(self, part_id, supplier):
+        self.conn.execute("DELETE FROM part_offers WHERE part_id=? AND supplier=?", (part_id, supplier))
+        self.conn.commit()
+
+    @staticmethod
+    def offer_price(offer, qty):
+        """قیمت واحد برای تعداد qty طبق قیمت پلکانی (یا None)."""
+        try:
+            tiers = json.loads(offer["tiers"] or "[]")
+        except ValueError:
+            tiers = []
+        price = None
+        for q, p in sorted(tiers):
+            if qty >= q or price is None:
+                price = p
+        return price if price is not None else offer["price"]
 
     # ================================================================ storage (کابینت / کشو / خانه)
     @staticmethod
@@ -852,13 +962,17 @@ class Database:
         self.conn.commit()
 
     # ================================================================ lion orders
-    def order_exists(self, order_code):
-        return self.q1("SELECT 1 FROM lion_orders WHERE order_code=?", (order_code,)) is not None
+    def order_exists(self, order_code, supplier="lion"):
+        return self.q1("SELECT 1 FROM lion_orders WHERE order_code=? AND supplier=?", (order_code, supplier)) is not None
 
-    def save_order(self, order, items):
+    def known_order_codes(self, supplier="lion"):
+        return {r[0] for r in self.conn.execute("SELECT order_code FROM lion_orders WHERE supplier=?", (supplier,))}
+
+    def save_order(self, order, items, supplier="lion"):
         cur = self.conn.execute(
-            "INSERT INTO lion_orders(order_code, order_date, order_ts, status, total, url, imported_at) VALUES(?,?,?,?,?,?,?)",
-            (order["code"], order.get("date", ""), jalali_to_greg(order.get("date", "")), order.get("status", ""),
+            "INSERT INTO lion_orders(supplier, order_code, order_date, order_ts, status, total, url, imported_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (supplier, order["code"], order.get("date", ""), jalali_to_greg(order.get("date", "")), order.get("status", ""),
              order.get("total", ""), order.get("url", ""), now()))
         oid = cur.lastrowid
         for it in items:
@@ -870,11 +984,12 @@ class Database:
         self.conn.commit()
         return oid
 
-    def update_order_info(self, order):
+    def update_order_info(self, order, supplier="lion"):
         self.conn.execute(
             "UPDATE lion_orders SET status=COALESCE(NULLIF(?,''), status), order_date=COALESCE(NULLIF(?,''), order_date), "
-            "total=COALESCE(NULLIF(?,''), total), url=COALESCE(NULLIF(?,''), url) WHERE order_code=?",
-            (order.get("status", ""), order.get("date", ""), order.get("total", ""), order.get("url", ""), order["code"]))
+            "total=COALESCE(NULLIF(?,''), total), url=COALESCE(NULLIF(?,''), url) WHERE order_code=? AND supplier=?",
+            (order.get("status", ""), order.get("date", ""), order.get("total", ""), order.get("url", ""), order["code"],
+             supplier))
         self.conn.commit()
 
     def get_order(self, order_id):
@@ -882,7 +997,7 @@ class Database:
 
     def list_orders(self):
         return self.q("SELECT o.*, (SELECT COUNT(*) FROM lion_order_items i WHERE i.order_id=o.id) AS item_count "
-                      "FROM lion_orders o ORDER BY CAST(o.order_code AS INTEGER) DESC")
+                      "FROM lion_orders o ORDER BY COALESCE(NULLIF(o.order_ts,''), o.imported_at) DESC, o.id DESC")
 
     def pending_orders(self):
         return self.q1("SELECT COUNT(*) FROM lion_orders WHERE added_to_stock=0")[0]
@@ -898,15 +1013,24 @@ class Database:
         self.conn.execute("UPDATE lion_orders SET added_to_stock=? WHERE id=?", (state, order_id))
         self.conn.commit()
 
-    def add_order_to_stock(self, order_id):
-        """اقلام سفارش را وارد انبار می‌کند. [part_id ...] قطعه‌های درگیر را برمی‌گرداند."""
+    def add_order_to_stock(self, order_id, mapping=None):
+        """اقلام سفارش را وارد انبار می‌کند. [part_id ...] قطعه‌های درگیر را برمی‌گرداند.
+        mapping: {item_id: پارت نامبر قطعه‌ی انبار} از پنجره‌ی بازبینی؛ None برای یک قلم = وارد نشود.
+        قلمی که در mapping نیست، با پارت نامبر خودش (قطعه‌ی موجود یا جدید) وارد می‌شود."""
+        mapping = mapping or {}
         order = self.get_order(order_id)
         if not order or order["added_to_stock"] == ORDER_IN_STOCK:
             return []
         touched = []
         ts = order["order_ts"] or now()
+        sup = order["supplier"] or "lion"
+        sup_name = SUPPLIER_NAMES.get(sup, sup)
         for it in self.order_items(order_id):
             pn = (it["part_number"] or "").strip()
+            if it["id"] in mapping:
+                if mapping[it["id"]] is None:
+                    continue
+                pn = mapping[it["id"]].strip()
             if not pn:
                 continue
             part = self.find_part(pn)
@@ -916,18 +1040,26 @@ class Database:
                     "UPDATE parts SET unit_price=COALESCE(NULLIF(?,0), unit_price), "
                     "description=COALESCE(NULLIF(description,''), ?), "
                     "purchase_link=COALESCE(NULLIF(purchase_link,''), ?) WHERE id=?",
-                    (it["unit_price"] or 0, it["description"], it["link"] or SUPPLIER_LION, pid))
+                    (it["unit_price"] or 0, it["description"], it["link"] or sup_name, pid))
             else:
                 cur = self.conn.execute(
                     "INSERT INTO parts(part_number, description, quantity, min_quantity, unit_price, purchase_link, "
                     "created_at, updated_at) VALUES(?,?,0,0,?,?,?,?)",
-                    (pn, it["description"], it["unit_price"] or 0, it["link"] or SUPPLIER_LION, now(), now()))
+                    (pn, it["description"], it["unit_price"] or 0, it["link"] or sup_name, now(), now()))
                 pid = cur.lastrowid
+            self.conn.execute("UPDATE lion_order_items SET part_id=? WHERE id=?", (pid, it["id"]))
+            # لینک محصول این فروشگاه برای مقایسه‌ی قیمت و سبد خرید (اگر هنوز ندارد)
+            if it["link"] and not self.q1("SELECT 1 FROM part_offers WHERE part_id=? AND supplier=?", (pid, sup)):
+                self.conn.execute(
+                    "INSERT INTO part_offers(part_id, supplier, url, supplier_pn, price, exact, fetched_at) "
+                    "VALUES(?,?,?,?,?,1,?)", (pid, sup, it["link"], it["part_number"], it["unit_price"] or None, now()))
             if it["unit_price"]:
-                self.add_price(pid, it["unit_price"], "lion", order["order_code"], ts)
-            self.change_stock(pid, int(it["quantity"] or 0), f"سفارش لیون {order['order_code']}", "lion", commit=False)
-            # از لیست خرید خط بخورد
-            self.conn.execute("DELETE FROM shopping WHERE part_number=? COLLATE NOCASE", (pn,))
+                self.add_price(pid, it["unit_price"], sup, order["order_code"], ts)
+            self.change_stock(pid, int(it["quantity"] or 0), f"سفارش {SUPPLIER_SHORT.get(sup, sup)} {order['order_code']}",
+                              sup, commit=False)
+            # از لیست خرید خط بخورد (هم اسم قطعه‌ی انبار، هم اسم فروشگاه)
+            self.conn.execute("DELETE FROM shopping WHERE part_number COLLATE NOCASE IN (?, ?)",
+                              (pn, (it["part_number"] or "").strip()))
             touched.append(pid)
         self.conn.execute("UPDATE lion_orders SET added_to_stock=1 WHERE id=?", (order_id,))
         self.conn.commit()
@@ -938,13 +1070,14 @@ class Database:
         if not order or order["added_to_stock"] != ORDER_IN_STOCK:
             return 0
         count = 0
+        sup = order["supplier"] or "lion"
         for it in self.order_items(order_id):
-            part = self.find_part(it["part_number"] or "")
+            part = self.get_part(it["part_id"]) if it["part_id"] else self.find_part(it["part_number"] or "")
             if part:
                 self.change_stock(part["id"], -int(it["quantity"] or 0),
-                                  f"لغو ورود سفارش لیون {order['order_code']}", "lion", commit=False)
-                self.conn.execute("DELETE FROM price_history WHERE part_id=? AND source='lion' AND ref=?",
-                                  (part["id"], order["order_code"]))
+                                  f"لغو ورود سفارش {SUPPLIER_SHORT.get(sup, sup)} {order['order_code']}", sup, commit=False)
+                self.conn.execute("DELETE FROM price_history WHERE part_id=? AND source=? AND ref=?",
+                                  (part["id"], sup, order["order_code"]))
                 count += 1
         self.conn.execute("UPDATE lion_orders SET added_to_stock=0 WHERE id=?", (order_id,))
         self.conn.commit()
@@ -980,8 +1113,9 @@ class Database:
         row = self.q1("SELECT id FROM bom_items WHERE project_id=? AND part_number=? COLLATE NOCASE",
                       (project_id, part_number))
         if row:
-            self.conn.execute("UPDATE bom_items SET quantity=quantity+?, designators=TRIM(COALESCE(designators,'')||' '||?) "
-                              "WHERE id=?", (quantity, designators or "", row["id"]))
+            self.conn.execute("UPDATE bom_items SET quantity=quantity+?, designators=CASE WHEN COALESCE(designators,'')='' "
+                              "THEN ? WHEN ?='' THEN designators ELSE designators||', '||? END WHERE id=?",
+                              (quantity, designators or "", designators or "", designators or "", row["id"]))
         else:
             self.conn.execute("INSERT INTO bom_items(project_id, part_number, quantity, designators, note) VALUES(?,?,?,?,?)",
                               (project_id, part_number.strip(), quantity, designators, note))
@@ -1052,6 +1186,126 @@ class Database:
                 y, mo = y - 1, 12
         return list(reversed(out))
 
+    def monthly_purchases_by_store(self, months=12):
+        """[(jalali 'YYYY/MM', {فروشنده: ریال})] برای نمودار خرید به تفکیک فروشگاه."""
+        totals = {}
+        for o in self.q("SELECT supplier, order_date, total FROM lion_orders"):
+            m = re.match(r"(\d{4})/(\d{1,2})", o["order_date"] or "")
+            if m:
+                key = f"{m.group(1)}/{int(m.group(2)):02d}"
+                d = totals.setdefault(key, {})
+                d[o["supplier"] or "lion"] = d.get(o["supplier"] or "lion", 0) + money(o["total"])
+        today = jdatetime.date.today()
+        out, y, mo = [], today.year, today.month
+        for _ in range(months):
+            key = f"{y}/{mo:02d}"
+            out.append((key, totals.get(key, {})))
+            mo -= 1
+            if mo == 0:
+                y, mo = y - 1, 12
+        return list(reversed(out))
+
+    def store_totals(self):
+        """{فروشنده: (تعداد سفارش، جمع ریال)}"""
+        out = {}
+        for o in self.q("SELECT supplier, total FROM lion_orders"):
+            n, t = out.get(o["supplier"] or "lion", (0, 0))
+            out[o["supplier"] or "lion"] = (n + 1, t + money(o["total"]))
+        return out
+
+    def consumption_forecast(self, days=180):
+        """پیش‌بینی تمام شدن: مصرف (خروج‌ها) در days روز اخیر -> روزهای باقی‌مانده.
+        [{part…, used, per_month, days_left}] مرتب از زودتر تمام‌شونده."""
+        since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+        rows = self.q(
+            "SELECT p.*, -SUM(t.change) AS used, MIN(t.created_at) AS first_out FROM transactions t "
+            "JOIN parts p ON p.id=t.part_id WHERE t.change < 0 AND t.created_at >= ? "
+            "AND COALESCE(t.reason,'') NOT LIKE 'لغو ورود%' GROUP BY t.part_id", (since,))
+        out = []
+        for r in rows:
+            # اگر قطعه تازه است، مصرف روی همان مدتی که داشته‌ایم پخش شود (حداقل ۳۰ روز)
+            created = r["created_at"] or since
+            span = max(30, min(days, (datetime.now() - datetime.strptime(max(created, since)[:10], "%Y-%m-%d")).days))
+            per_day = (r["used"] or 0) / span
+            if per_day <= 0 or r["needs_count"]:
+                continue
+            d = dict(r)
+            d["per_month"] = per_day * 30
+            d["days_left"] = max(r["quantity"], 0) / per_day
+            out.append(d)
+        out.sort(key=lambda d: d["days_left"])
+        return out
+
+    def data_age_days(self):
+        """از چند روز پیش اطلاعات انبار ثبت شده (اولین قطعه یا تراکنش)."""
+        r = self.q1("SELECT MIN(t) FROM (SELECT MIN(created_at) AS t FROM parts UNION ALL "
+                    "SELECT MIN(created_at) FROM transactions)")[0]
+        try:
+            return (datetime.now() - datetime.strptime((r or "")[:10], "%Y-%m-%d")).days
+        except ValueError:
+            return 0
+
+    def dead_stock(self, months=12):
+        """قطعه‌های دارای موجودی که در months ماه اخیر هیچ خروجی نداشته‌اند (و قدیمی‌تر از آن هستند)."""
+        since = (datetime.now() - timedelta(days=months * 30)).strftime("%Y-%m-%d")
+        return self.q(
+            "SELECT p.*, MAX(p.quantity,0)*p.unit_price AS value, "
+            "(SELECT MAX(created_at) FROM transactions t WHERE t.part_id=p.id AND t.change<0) AS last_out "
+            "FROM parts p WHERE p.quantity > 0 AND COALESCE(p.created_at,'') < ? "
+            "AND NOT EXISTS (SELECT 1 FROM transactions t WHERE t.part_id=p.id AND t.change<0 AND t.created_at >= ?) "
+            "ORDER BY value DESC", (since, since))
+
+    def price_rises(self, months=12):
+        """تغییر قیمت خرید (فقط قیمت سفارش‌ها) در months ماه اخیر.
+        -> ([(part_number, description, اولین, آخرین, درصد)], میانگین درصد وزنی)"""
+        since = (datetime.now() - timedelta(days=months * 30)).strftime("%Y-%m-%d")
+        rows = self.q(
+            "SELECT h.part_id, h.price, h.created_at, p.part_number, p.description, MAX(p.quantity,0) AS q "
+            "FROM price_history h JOIN parts p ON p.id=h.part_id "
+            "WHERE h.price > 0 AND h.created_at >= ? "
+            "ORDER BY h.part_id, h.created_at", (since,))
+        series = {}
+        for r in rows:
+            series.setdefault(r["part_id"], []).append(r)
+        out, wsum, w = [], 0.0, 0.0
+        for pts in series.values():
+            first, last = pts[0], pts[-1]
+            try:   # دو قیمت باید حداقل دو هفته فاصله داشته باشند تا «تغییر در زمان» باشد، نه تفاوت منبع
+                gap = (datetime.strptime(last["created_at"][:10], "%Y-%m-%d")
+                       - datetime.strptime(first["created_at"][:10], "%Y-%m-%d")).days
+            except ValueError:
+                gap = 0
+            if len(pts) < 2 or gap < 14:
+                continue
+            ch = (last["price"] - first["price"]) / first["price"] * 100
+            if abs(ch) > 500:      # احتمالاً واحد/بسته‌ی متفاوت؛ در میانگین حساب نشود
+                continue
+            out.append((last["part_number"], last["description"], first["price"], last["price"], ch))
+            weight = last["price"] * max(last["q"], 1)
+            wsum += ch * weight
+            w += weight
+        out.sort(key=lambda x: -x[4])
+        return out, (wsum / w if w else None)
+
+    def market_value(self, keys):
+        """ارزش انبار با قیمت امروز فروشگاه‌ها (ارزان‌ترین قیمت ۱ عددِ دقیق) در کنار قیمت خرید.
+        -> (ارزش با قیمت خرید، ارزش روز، تعداد قطعه‌ی دارای قیمت روز، تعداد قطعه‌ی موجود)"""
+        offers = self.offers_map()
+        buy = day = 0.0
+        priced = n = 0
+        for p in self.q("SELECT id, quantity, unit_price FROM parts WHERE quantity > 0"):
+            n += 1
+            own = p["quantity"] * (p["unit_price"] or 0)
+            prices = [o["price"] for k, o in offers.get(p["id"], {}).items()
+                      if k in keys and o["exact"] and o["price"]]
+            buy += own
+            if prices:
+                day += p["quantity"] * min(prices)
+                priced += 1
+            else:
+                day += own
+        return buy, day, priced, n
+
     def monthly_inflow(self, months=12):
         """[(jalali 'YYYY/MM', ارزش ریالی ورودی‌ها)] از تراکنش‌های ورود (به‌جز موجودی اولیه)."""
         totals = {}
@@ -1085,7 +1339,7 @@ class Database:
         since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
         return self.q(
             "SELECT p.part_number, p.description, -SUM(t.change) AS used FROM transactions t JOIN parts p ON p.id=t.part_id "
-            "WHERE t.change < 0 AND t.source != 'lion' AND t.created_at >= ? GROUP BY t.part_id ORDER BY used DESC LIMIT ?",
+            "WHERE t.change < 0 AND t.source NOT IN ('lion', 'skytech', 'javan') AND t.created_at >= ? GROUP BY t.part_id ORDER BY used DESC LIMIT ?",
             (since, limit))
 
     def top_value(self, limit=10):

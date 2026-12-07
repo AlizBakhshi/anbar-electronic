@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QCompleter, QDialog, QDoubl
 
 import appinfo
 import lion_client as lion
-from db import SUPPLIER_LION
+from db import SUPPLIER_LION, SUPPLIER_SHORT
 from .theme import Theme
 from .widgets import tokens_match, BaseDialog, Button, Divider, fmt_int, fmt_money, label, toast
 
@@ -156,21 +156,13 @@ class PartSearchInput(QLineEdit):
     کلمه‌ها با فاصله جدا می‌شوند و همه باید پیدا شوند؛ با انتخاب، فقط پارت نامبر درج می‌شود."""
     SEP = "   —   "
 
-    def __init__(self, db, text="", placeholder="پارت نامبر یا بخشی از توضیحات…", parent=None):
+    def __init__(self, db, text="", placeholder="پارت نامبر یا بخشی از توضیحات…", parent=None, items=None):
         super().__init__(text or "", parent)
         from PySide6.QtCore import QStringListModel
         self.setPlaceholderText(placeholder)
         self.setLayoutDirection(Qt.LeftToRight)
         self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-        cats, locs = db.categories(), db.locations_map()
-        self.items = []
-        for p in db.list_parts():
-            desc = (p["description"] or "").split(" | ")[0]
-            cat = cats.get(p["category_id"])
-            hay = " ".join(str(x or "") for x in (p["part_number"], p["description"], p["package"], p["manufacturer"],
-                                                  cat["path"] if cat else "", " ".join(locs.get(p["id"], []))))
-            stock = "؟" if p["needs_count"] else str(p["quantity"])
-            self.items.append((p["part_number"], f"{p['part_number']}{self.SEP}{desc}   [{stock}]", self._norm(hay)))
+        self.items = items if items is not None else self.build_items(db)
         self.model = QStringListModel(self)
         self.comp = QCompleter(self.model, self)
         self.comp.setCompletionMode(QCompleter.UnfilteredPopupCompletion)
@@ -178,6 +170,20 @@ class PartSearchInput(QLineEdit):
         self.comp.setWidget(self)
         self.comp.activated[str].connect(self.choose)
         self.textEdited.connect(self.on_edit)
+
+    @classmethod
+    def build_items(cls, db):
+        """برای چند فیلد هم‌زمان (مثل بازبینی BOM) یک بار ساخته و به همه داده می‌شود."""
+        cats, locs = db.categories(), db.locations_map()
+        items = []
+        for p in db.list_parts():
+            desc = (p["description"] or "").split(" | ")[0]
+            cat = cats.get(p["category_id"])
+            hay = " ".join(str(x or "") for x in (p["part_number"], p["description"], p["package"], p["manufacturer"],
+                                                  cat["path"] if cat else "", " ".join(locs.get(p["id"], []))))
+            stock = "؟" if p["needs_count"] else str(p["quantity"])
+            items.append((p["part_number"], f"{p['part_number']}{cls.SEP}{desc}   [{stock}]", cls._norm(hay)))
+        return items
 
     @staticmethod
     def _norm(t):
@@ -235,22 +241,34 @@ class EnterToSave(QDialog):
 
 # ------------------------------------------------------------------ lookup worker
 class LookupWorker(QThread):
+    """اطلاعات قطعه از سایت فروشگاه‌های روشن: اول لینک خود قطعه، بعد جستجو به ترتیب لیون، اسکای‌تک، جوان."""
     done = Signal(object, str)
 
-    def __init__(self, part_number, url=None):
+    def __init__(self, part_number, url=None, keys=("lion",)):
         super().__init__()
-        self.pn, self.url = part_number, url
+        self.pn, self.url, self.keys = part_number, url, list(keys)
 
     def run(self):
+        import suppliers
         try:
-            exact = True
-            url = self.url
+            exact, key, url = True, suppliers.of_link(self.url), self.url
             if not url:
-                url, exact = lion.search_product(self.pn, allow_prefix=True)
+                near = None
+                for k in self.keys:
+                    u, ex = suppliers.module(k).search_product(self.pn, allow_prefix=True)
+                    if u and ex:
+                        key, url = k, u
+                        break
+                    if u and near is None:
+                        near = (k, u)
+                if not url and near:
+                    (key, url), exact = near, False
             if not url:
-                self.done.emit(None, "این پارت نامبر در سایت لیون پیدا نشد")
+                names = "، ".join(suppliers.SHORT[k] for k in self.keys)
+                self.done.emit(None, f"این پارت نامبر در سایت {names} پیدا نشد")
                 return
-            info = lion.fetch_product_info(url)
+            info = suppliers.module(key).fetch_product_info(url)
+            info.setdefault("supplier", key)
             info["_exact"] = exact
             info.get("specs", {}).pop("Part Number", None)
             self.done.emit(info, "")
@@ -268,7 +286,9 @@ class PartDialog(BaseDialog, EnterToSave):
         self.worker = None
 
         self.pn = line(p.get("part_number"), "مثلاً STM32F103C8T6", ltr=True)
-        self.lookup_btn = Button("دریافت از لیون", "sparkle", tip="پر کردن خودکار توضیحات، دسته، سازنده، پکیج و دیتاشیت از سایت لیون")
+        self.lookup_btn = Button("دریافت از سایت", "sparkle",
+                                 tip="پر کردن خودکار توضیحات، سازنده، پکیج، دیتاشیت و قیمت از سایت فروشگاه‌های روشن "
+                                     "(دسته‌بندی فقط از لیون)")
         self.lookup_btn.setAutoDefault(False)
         self.lookup_btn.clicked.connect(self.lookup)
         self.desc = QPlainTextEdit(p.get("description") or "")
@@ -335,9 +355,10 @@ class PartDialog(BaseDialog, EnterToSave):
         self.footer_left.addWidget(self.err)
         self.add_buttons("ذخیره", "انصراف", ok_icon="check")
         self.lookup_done = False
-        lion_on = appinfo.lion_enabled(db)
-        self.lookup_btn.setVisible(lion_on)
-        self.lion_btn.setVisible(lion_on)
+        import suppliers
+        self.shop_keys = suppliers.enabled(db)
+        self.lookup_btn.setVisible(bool(self.shop_keys))
+        self.lion_btn.setVisible(appinfo.lion_enabled(db))
         self.install_enter()
         for e in (self.link, self.ds):
             e.setCursorPosition(0)
@@ -356,19 +377,21 @@ class PartDialog(BaseDialog, EnterToSave):
 
     def lookup(self):
         pn = self.pn.text().strip()
-        url = self.link.text().strip() if "lionelectronic.ir/products/" in self.link.text() else None
+        import suppliers
+        link = self.link.text().strip()
+        url = link if suppliers.of_link(link) in self.shop_keys and suppliers.product_id(link) else None
         if not pn and not url:
             self.show_err("اول پارت نامبر را بنویسید")
             return
         self.lookup_btn.setEnabled(False)
         self.lookup_btn.setText("در حال دریافت…")
-        self.worker = LookupWorker(pn, url)
+        self.worker = LookupWorker(pn, url, self.shop_keys)
         self.worker.done.connect(self.on_lookup)
         self.worker.start()
 
     def on_lookup(self, info, err):
         self.lookup_btn.setEnabled(True)
-        self.lookup_btn.setText("دریافت از لیون")
+        self.lookup_btn.setText("دریافت از سایت")
         if err or not info:
             self.show_err(err or "چیزی پیدا نشد")
             return
@@ -390,9 +413,11 @@ class PartDialog(BaseDialog, EnterToSave):
             self.link.setText(info["url"])
         if info.get("part_number") and not self.pn.text().strip():
             self.pn.setText(info["part_number"])
+        import suppliers
+        shop = suppliers.SHORT.get(info.get("supplier"), "")
         if not info.get("_exact", True) and info.get("part_number"):
-            self.show_err(f"دقیقاً پیدا نشد؛ نزدیک‌ترین محصول لیون: {info['part_number']} — بررسی کنید")
-        toast(self, "اطلاعات از سایت لیون دریافت شد" +
+            self.show_err(f"دقیقاً پیدا نشد؛ نزدیک‌ترین محصول {shop}: {info['part_number']} — بررسی کنید")
+        toast(self, f"اطلاعات از سایت {shop} دریافت شد" +
               (f" — قیمت ۱ عدد: {int(info['price']):,} ریال" if info.get("price") else " (قیمت در سایت نبود)"))
 
     def show_err(self, text):
@@ -507,13 +532,14 @@ class StockDialog(BaseDialog, EnterToSave):
 # ------------------------------------------------------------------ new orders
 class NewOrdersDialog(BaseDialog):
     def __init__(self, parent, orders):
-        super().__init__(parent, f"{len(orders)} سفارش جدید از لیون",
+        super().__init__(parent, f"{len(orders)} سفارش جدید",
                          "تیک سفارش‌هایی را بزنید که باید به موجودی انبار اضافه شوند.", 560)
         self.list = QListWidget()
         self.list.setMinimumHeight(min(380, 64 * len(orders) + 8))
         self.list.setSpacing(2)
         for o in orders:
-            it = QListWidgetItem(f"سفارش {o['order_code']}   ·   {o['status'] or ''}\n"
+            shop = SUPPLIER_SHORT.get(o["supplier"], "")
+            it = QListWidgetItem(f"سفارش {shop} {o['order_code']}   ·   {o['status'] or ''}\n"
                                  f"{o['order_date'] or ''}   ·   {o['item_count']} قلم   ·   {o['total'] or ''}")
             it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
             it.setCheckState(Qt.Unchecked)
@@ -672,7 +698,7 @@ class ImportDialog(BaseDialog):
 
 # ------------------------------------------------------------------ shortcuts help
 SHORTCUTS = [
-    ("عمومی", [("Ctrl+1 … Ctrl+8", "رفتن به صفحه‌ها"), ("F5", "بررسی سفارش‌های جدید لیون (اگر روشن باشد)"),
+    ("عمومی", [("Ctrl+1 … Ctrl+9", "رفتن به صفحه‌ها"), ("F5", "بررسی سفارش‌های جدید فروشگاه‌ها (اگر روشن باشند)"),
                ("Ctrl+F  یا  /", "جستجو"), ("Ctrl+Shift+L", "تغییر تم تیره/روشن"), ("F1", "همین راهنما")]),
     ("قفسه‌ها", [("← ↑ → ↓", "جابه‌جایی بین خانه‌ها"), ("Enter / دابل‌کلیک", "تعریف یا ویرایش خانه"),
                  ("Shift+فلش / Shift+کلیک / کشیدن", "انتخاب چند خانه برای ادغام (بعد راست‌کلیک)"),

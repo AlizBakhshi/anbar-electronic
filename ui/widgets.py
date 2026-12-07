@@ -237,6 +237,7 @@ class DataTable(QTableView):
             if c.pill:
                 self.setItemDelegateForColumn(i, PillDelegate(self))
         self.min_stretch = 180
+        self.off = set()   # کلید ستون‌هایی که همیشه پنهان‌اند (مثلاً فروشگاه خاموش)
         self.doubleClicked.connect(lambda idx: self.activated_row.emit(idx.data(RowRole)))
         self.selectionModel().selectionChanged.connect(lambda *a: self.selection_changed.emit())
 
@@ -268,6 +269,13 @@ class DataTable(QTableView):
         sm.select(selection, QItemSelectionModel.ClearAndSelect)
         if cur is not None:
             sm.setCurrentIndex(cur, QItemSelectionModel.NoUpdate)
+
+    def set_off(self, keys):
+        """ستون‌هایی که نباید دیده شوند (مستقل از جا شدن در عرض)."""
+        keys = set(keys)
+        if keys != self.off:
+            self.off = keys
+            self.fit_columns()
 
     def set_filter(self, fn):
         self.proxy.set_predicate(fn)
@@ -304,8 +312,9 @@ class DataTable(QTableView):
     def fit_columns(self):
         """ستون‌های کم‌اهمیت را وقتی جا نیست پنهان می‌کند تا ستون اصلی فشرده نشود."""
         avail = self.viewport().width()
-        order = sorted([i for i, c in enumerate(self.cols) if c.hide], key=lambda i: self.cols[i].hide)
-        hidden = set()
+        order = sorted([i for i, c in enumerate(self.cols) if c.hide and c.key not in self.off],
+                       key=lambda i: self.cols[i].hide)
+        hidden = {i for i, c in enumerate(self.cols) if c.key in self.off}
         def need():
             return sum(c.width for i, c in enumerate(self.cols) if not c.stretch and i not in hidden) + self.min_stretch
         for i in order:

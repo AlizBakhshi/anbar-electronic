@@ -1,10 +1,11 @@
-"""صفحه‌ی سفارش‌های لیون."""
+"""صفحه‌ی سفارش‌ها از فروشگاه‌های آنلاین (لیون، اسکای‌تک، جوان الکترونیک)."""
 import time
 import webbrowser
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QComboBox, QHBoxLayout, QMenu, QProgressBar, QSplitter, QVBoxLayout, QWidget
 
+import suppliers
 from db import ORDER_IGNORED, ORDER_IN_STOCK, ORDER_PENDING
 from ..theme import icon
 from ..widgets import (Button, Card, Col, DataTable, PageHeader, SearchBox, Segment, confirm, first_part, fmt_int,
@@ -24,7 +25,7 @@ class OrdersPage(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(14)
-        self.header = PageHeader("سفارش‌های لیون", "سفارش‌ها از حساب کاربری شما در lionelectronic.ir خوانده می‌شوند")
+        self.header = PageHeader("سفارش‌ها", "سفارش‌ها از حساب کاربری شما در فروشگاه‌های روشن خوانده می‌شوند")
         self.sync_btn = Button("بررسی سفارش‌های جدید", "refresh", "Primary", tip="F5")
         self.sync_btn.clicked.connect(lambda: app.start_sync())
         self.limit = QComboBox()
@@ -78,8 +79,12 @@ class OrdersPage(QWidget):
         self.search.changed.connect(self.apply_filter)
         self.seg = Segment([("all", "همه"), ("pending", "در انتظار"), ("stock", "وارد شده"), ("ignored", "وارد نمی‌شود")])
         self.seg.changed.connect(lambda _: self.apply_filter())
+        self.shop = QComboBox()
+        self.shop.setToolTip("فروشگاه")
+        self.shop.currentIndexChanged.connect(lambda _: self.apply_filter())
         bar.addWidget(self.search)
         bar.addWidget(self.seg)
+        bar.addWidget(self.shop)
         bar.addStretch(1)
         for text, ic, kind, fn, tip in [
             ("ورود به انبار", "download", "Primary", self.to_stock, "Ctrl+Enter"),
@@ -94,7 +99,8 @@ class OrdersPage(QWidget):
         split = QSplitter(Qt.Vertical)
         split.setChildrenCollapsible(False)
         split.setHandleWidth(12)
-        cols = [Col("order_code", "شماره سفارش", 120, "center", "num"),
+        cols = [Col("shop", "فروشگاه", 110, "center"),
+                Col("order_code", "شماره سفارش", 120, "center", "num"),
                 Col("order_date", "تاریخ", 150, "center"),
                 Col("status", "وضعیت در سایت", 170, "center"),
                 Col("total", "مبلغ", 170, "center"),
@@ -102,7 +108,7 @@ class OrdersPage(QWidget):
                 Col("state", "انبار", 150, "center", pill=lambda r: STATE.get(r["added_to_stock"], ("", "muted"))),
                 Col("spacer", "", 10, stretch=True)]
         self.orders = DataTable(cols, empty_text="سفارشی نیست — «بررسی سفارش‌های جدید» را بزنید")
-        self.orders.sortByColumn(1, Qt.DescendingOrder)   # جدیدترین سفارش بالا
+        self.orders.sortByColumn(2, Qt.DescendingOrder)   # جدیدترین سفارش بالا
         self.orders.selection_changed.connect(self.show_items)
         self.orders.activated_row.connect(lambda r: self.open_site())
         self.orders.context_menu.connect(self.menu)
@@ -200,9 +206,25 @@ class OrdersPage(QWidget):
     def refresh(self):
         rows = []
         pns = {}
+        keys = suppliers.enabled(self.db)
+        cur = self.shop.currentData()
+        self.shop.blockSignals(True)
+        self.shop.clear()
+        self.shop.addItem("همه‌ی فروشگاه‌ها", "")
+        for k in suppliers.ORDER:
+            if k in keys or self.db.known_order_codes(k):
+                self.shop.addItem(suppliers.NAMES[k], k)
+        self.shop.setCurrentIndex(max(0, self.shop.findData(cur or "")))
+        self.shop.setVisible(self.shop.count() > 2)
+        self.shop.blockSignals(False)
+        multi = self.shop.count() > 2
+        self.orders.setColumnHidden(0, not multi)
+        names = [suppliers.NAMES[k] for k in keys]
+        self.header.sub.setText("سفارش‌ها از حساب کاربری شما در " + ("، ".join(names) or "فروشگاه‌ها") + " خوانده می‌شوند")
         for o in self.db.list_orders():
             r = dict(o)
             r["state"] = STATE.get(o["added_to_stock"], ("",))[0]
+            r["shop"] = suppliers.SHORT.get(o["supplier"], o["supplier"])
             rows.append(r)
         for it in self.db.q("SELECT order_id, part_number FROM lion_order_items"):
             pns.setdefault(it["order_id"], []).append(it["part_number"].lower())
@@ -215,7 +237,9 @@ class OrdersPage(QWidget):
     def apply_filter(self):
         q = self.search.text().strip().lower()
         st = {"all": None, "pending": ORDER_PENDING, "stock": ORDER_IN_STOCK, "ignored": ORDER_IGNORED}[self.seg.value]
-        self.orders.set_filter(lambda r: (not q or q in r["_hay"]) and (st is None or r["added_to_stock"] == st))
+        shop = self.shop.currentData() or ""
+        self.orders.set_filter(lambda r: (not q or q in r["_hay"]) and (st is None or r["added_to_stock"] == st)
+                               and (not shop or r["supplier"] == shop))
 
     def show_items(self):
         rows = self.orders.selected_rows()
@@ -224,13 +248,15 @@ class OrdersPage(QWidget):
             self.items_title.setText("اقلام سفارش" if not rows else f"{len(rows)} سفارش انتخاب شده")
             return
         o = rows[0]
-        self.items_title.setText(f"اقلام سفارش {o['order_code']}   ·   {o['order_date'] or ''}")
+        self.items_title.setText(f"اقلام سفارش {o['shop']} {o['order_code']}   ·   {o['order_date'] or ''}")
         items = []
         for it in self.db.order_items(o["id"]):
             r = dict(it)
             r["desc"] = first_part(it["description"])
-            p = self.db.find_part(it["part_number"])
+            p = self.db.get_part(it["part_id"]) if it["part_id"] else self.db.find_part(it["part_number"])
             r["stock_now"] = p["quantity"] if p else 0
+            if p and p["part_number"].lower() != (it["part_number"] or "").lower():
+                r["desc"] = f"→ {p['part_number']}   " + r["desc"]   # وارد قطعه‌ای با اسم دیگر شده
             r["part_id"] = p["id"] if p else None
             items.append(r)
         self.items.set_rows(items, keep_selection=False)
@@ -249,11 +275,11 @@ class OrdersPage(QWidget):
         rows = [r for r in self._sel() if r["added_to_stock"] != ORDER_IN_STOCK]
         if not rows:
             return
-        touched = []
-        for r in rows:
-            touched += self.db.add_order_to_stock(r["id"])
+        touched = self.app.stock_orders([r["id"] for r in rows])
+        if touched is None:
+            return
         self.app.data_changed()
-        toast(self, f"{len(rows)} سفارش ({len(touched)} قلم) وارد انبار شد — اطلاعات و عکس قطعه‌ها از سایت لیون تکمیل می‌شود")
+        toast(self, f"{len(rows)} سفارش ({len(touched)} قلم) وارد انبار شد — اطلاعات و عکس قطعه‌ها از سایت فروشگاه تکمیل می‌شود")
         self.app.enrich(list(set(touched)), quiet=True)
 
     def ignore(self):

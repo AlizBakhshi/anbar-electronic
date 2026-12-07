@@ -11,7 +11,7 @@ import images
 import importer
 from db import to_jalali
 import appinfo
-from lion_client import search_url
+import suppliers
 from ..charts import Sparkline
 from ..dialogs import ImportDialog, PartDialog, StockDialog
 from ..theme import Theme, icon
@@ -25,9 +25,18 @@ def norm(text):
     return (text or "").lower().replace("ي", "ی").replace("ك", "ک")
 
 
+def search_url(db, part_number):
+    """جستجوی پارت نامبر در اولین فروشگاه روشن (پیش‌فرض لیون)."""
+    keys = suppliers.enabled(db) or ["lion"]
+    return suppliers.module(keys[0]).search_url(part_number)
+
+
 def purchase_label(link):
     link = link or ""
-    if "lionelectronic" in link or "لیون" in link:
+    key = suppliers.of_link(link)
+    if key:
+        return suppliers.SHORT[key]
+    if "لیون" in link:
         return "لیون"
     if link.startswith("http"):
         return link.split("/")[2].replace("www.", "")
@@ -184,6 +193,13 @@ class DetailPanel(QFrame):
         links.addWidget(self.buy_btn)
         sl.addLayout(links)
 
+        self.offers_title = label("قیمت در فروشگاه‌ها", "Faint")
+        sl.addWidget(self.offers_title)
+        self.offers = label("", None, wrap=True)
+        self.offers.setTextFormat(Qt.RichText)
+        self.offers.setOpenExternalLinks(True)
+        sl.addWidget(self.offers)
+
         self.specs = label("", "Faint", wrap=True)
         self.specs.setTextInteractionFlags(Qt.TextSelectableByMouse)
         sl.addWidget(self.specs)
@@ -228,7 +244,33 @@ class DetailPanel(QFrame):
             webbrowser.open(p["datasheet"])
         elif which == "buy":
             link = p["purchase_link"] or ""
-            webbrowser.open(link if link.startswith("http") else search_url(p["part_number"]))
+            webbrowser.open(link if link.startswith("http") else search_url(self.page.db, p["part_number"]))
+
+    def show_offers(self, p):
+        """قیمت ۱ عدد و موجودی قطعه در هر فروشگاه روشن (از آخرین «مقایسه‌ی قیمت» یا تکمیل اطلاعات)."""
+        db = self.page.db
+        keys = suppliers.enabled(db)
+        offs = {o["supplier"]: o for o in db.offers(p["id"]) if o["supplier"] in keys}
+        rows = []
+        prices = [o["price"] for o in offs.values() if o["price"] and o["exact"] and o["stock"] != 0]
+        best = min(prices) if prices else None
+        for k in keys:
+            o = offs.get(k)
+            if o is None:
+                continue
+            if o["stock"] is None or o["stock"] < 0:
+                st = "موجود" if o["stock"] == -1 else ""
+            else:
+                st = "ناموجود" if o["stock"] == 0 else f"موجودی {fmt_int(o['stock'])}"
+            price = f"{fmt_money(o['price'])} ریال" if o["price"] else "بدون قیمت"
+            color = Theme.c["success"] if best and o["price"] == best and o["stock"] != 0 else Theme.c["text2"]
+            near = "" if o["exact"] else f" <span style='color:{Theme.c['warning']}'>(مشابه: {o['supplier_pn']})</span>"
+            rows.append(f"<a href='{o['url']}' style='color:{Theme.c['accent_text']}; text-decoration:none'>"
+                        f"<b>{suppliers.SHORT[k]}</b></a>: <span style='color:{color}'>{price}</span>"
+                        + (f"  ·  {st}" if st else "") + near)
+        self.offers.setText("<br>".join(rows))
+        self.offers.setVisible(bool(rows))
+        self.offers_title.setVisible(bool(rows))
 
     def show_none(self):
         self.part = None
@@ -299,8 +341,10 @@ class DetailPanel(QFrame):
             self.price_change.style().polish(self.price_change)
         self.ds_btn.setVisible(bool(p["datasheet"]))
         has_link = (p["purchase_link"] or "").startswith("http")
-        self.buy_btn.setText("صفحه‌ی خرید" if has_link else "جستجو در لیون")
-        self.buy_btn.setVisible(has_link or appinfo.lion_enabled(self.page.db))
+        keys = suppliers.enabled(db)
+        self.buy_btn.setText("صفحه‌ی خرید" if has_link else f"جستجو در {suppliers.SHORT[keys[0]]}" if keys else "")
+        self.buy_btn.setVisible(has_link or bool(keys))
+        self.show_offers(p)
         specs = {}
         try:
             specs = json.loads(p["specs"] or "{}")
@@ -837,9 +881,10 @@ class PartsPage(QWidget):
             p = self.db.get_part(rows[0]["id"])
             if (p["purchase_link"] or "").startswith("http"):
                 m.addAction(icon("external", size=16), "صفحه‌ی خرید", lambda: webbrowser.open(p["purchase_link"]))
-            elif appinfo.lion_enabled(self.db):
-                m.addAction(icon("external", size=16), "جستجو در لیون",
-                            lambda: webbrowser.open(search_url(p["part_number"])))
+            for k in suppliers.enabled(self.db):
+                if suppliers.of_link(p["purchase_link"]) != k:
+                    m.addAction(icon("external", size=16), f"جستجو در {suppliers.SHORT[k]}",
+                                lambda k=k: webbrowser.open(suppliers.module(k).search_url(p["part_number"])))
             if p["datasheet"]:
                 m.addAction(icon("file", size=16), "دیتاشیت", lambda: webbrowser.open(p["datasheet"]))
         if len(rows) == 2:
@@ -849,11 +894,14 @@ class PartsPage(QWidget):
         m.addAction(icon("qr", size=16), "چاپ برچسب\tCtrl+P", self.print_labels)
         if len(rows) <= 3:
             m.addAction(icon("tag", size=16), "لیبل قفسه\tCtrl+L", self.shelf_label)
+        if suppliers.enabled(self.db):
+            m.addAction(icon("sparkle", size=16), "مقایسه‌ی قیمت فروشگاه‌ها",
+                        lambda: self.app.compare_prices([r["id"] for r in rows]))
+            m.addAction(icon("sparkle", size=16), "دریافت اطلاعات و قیمت از سایت",
+                        lambda: self.app.enrich([r["id"] for r in rows], update_price=True))
         if appinfo.lion_enabled(self.db):
             m.addAction(icon("search", size=16), "یافتن معادل در لیون (مقاومت، خازن، …)",
                         lambda: self.app.match_passives([r["id"] for r in rows]))
-            m.addAction(icon("sparkle", size=16), "دریافت اطلاعات و قیمت از لیون",
-                        lambda: self.app.enrich([r["id"] for r in rows], update_price=True))
         m.addSeparator()
         m.addAction(icon("trash", color=Theme.c["danger"], size=16),
                     "حذف" + (f" ({len(rows)} مورد)" if len(rows) > 1 else "") + "\tDelete", self.delete)

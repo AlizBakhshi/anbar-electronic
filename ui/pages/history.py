@@ -4,7 +4,8 @@ from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from db import to_jalali
 from ..widgets import Card, Col, DataTable, PageHeader, SearchBox, Segment, first_part, label
 
-SOURCES = {"manual": "دستی", "lion": "سفارش لیون", "project": "ساخت پروژه", "import": "ایمپورت"}
+SOURCES = {"manual": "دستی", "lion": "سفارش لیون", "skytech": "سفارش اسکای‌تک", "javan": "سفارش جوان",
+           "project": "ساخت پروژه", "import": "ایمپورت"}
 
 
 class HistoryPage(QWidget):

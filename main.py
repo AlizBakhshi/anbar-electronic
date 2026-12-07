@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMainW
                                QVBoxLayout, QWidget)
 
 import appinfo
+import suppliers
 from db import Database, ORDER_IGNORED
 from ui import theme as th
 from ui.dialogs import CaptchaDialog, NewOrdersDialog, ShortcutsDialog, WelcomeDialog
@@ -17,13 +18,14 @@ from ui.pages.parts import PartsPage
 from ui.pages.projects import ProjectsPage
 from ui.pages.settings import SettingsPage
 from ui.pages.shopping import ShoppingPage
+from ui.pages.site_search import SiteSearchPage
 from ui.pages.storage import StoragePage
 from ui.pages.stats import StatsPage
 from ui.widgets import info, label, shortcut, toast
 from ui.workers import CategoriesWorker, EnrichWorker, SyncWorker
 
-NAV = [("parts", "انبار قطعات", "box"), ("storage", "قفسه‌ها", "archive"), ("orders", "سفارش‌های لیون", "inbox"), ("projects", "پروژه‌ها و BOM", "layers"),
-       ("shopping", "لیست خرید", "cart"), ("stats", "آمار", "chart"), ("history", "ورود و خروج", "history"),
+NAV = [("parts", "انبار قطعات", "box"), ("storage", "قفسه‌ها", "archive"), ("orders", "سفارش‌ها", "inbox"), ("projects", "پروژه‌ها و BOM", "layers"),
+       ("shopping", "لیست خرید", "cart"), ("sitesearch", "جستجو در سایت‌ها", "globe"), ("stats", "آمار", "chart"), ("history", "ورود و خروج", "history"),
        ("settings", "تنظیمات", "settings")]
 
 
@@ -143,7 +145,7 @@ class MainWindow(QMainWindow):
         h.addWidget(wrap, 1)
 
         self.pages = {"parts": PartsPage(self), "storage": StoragePage(self), "orders": OrdersPage(self), "projects": ProjectsPage(self),
-                      "shopping": ShoppingPage(self), "stats": StatsPage(self), "history": HistoryPage(self),
+                      "shopping": ShoppingPage(self), "sitesearch": SiteSearchPage(self), "stats": StatsPage(self), "history": HistoryPage(self),
                       "settings": SettingsPage(self)}
         for p in self.pages.values():
             self.stack.addWidget(p)
@@ -198,9 +200,13 @@ class MainWindow(QMainWindow):
     def lion_on(self):
         return appinfo.lion_enabled(self.db)
 
+    def shops_on(self):
+        """حداقل یکی از فروشگاه‌ها (لیون، اسکای‌تک، جوان) روشن است."""
+        return bool(suppliers.enabled(self.db))
+
     def apply_lion_visibility(self):
-        """صفحه‌ی سفارش‌های لیون و کارهای خودکار لیون فقط وقتی اتصال لیون روشن است."""
-        on = self.lion_on()
+        """صفحه‌ی سفارش‌ها و کارهای خودکار فقط وقتی حداقل یک فروشگاه روشن است."""
+        on = self.shops_on()
         self.nav["orders"].setVisible(on)
         if not on and self.current == "orders":
             self.show_page("parts")
@@ -210,7 +216,7 @@ class MainWindow(QMainWindow):
             self.refresh_page(self.current)
 
     def show_page(self, key):
-        if key == "orders" and not self.lion_on():
+        if key == "orders" and not self.shops_on():
             key = "parts"
         self.current = key
         for k, b in self.nav.items():
@@ -231,7 +237,7 @@ class MainWindow(QMainWindow):
         self.update_badges()
 
     def update_badges(self):
-        self.nav["orders"].set_badge(self.db.pending_orders() if self.lion_on() else 0)
+        self.nav["orders"].set_badge(self.db.pending_orders() if self.shops_on() else 0)
         self.nav["shopping"].set_badge(self.db.q1("SELECT COUNT(*) FROM shopping")[0])
 
     def show_part(self, part_id):
@@ -277,19 +283,19 @@ class MainWindow(QMainWindow):
         except ValueError:
             minutes = 0
         self.auto_timer.stop()
-        if minutes > 0 and self.lion_on():
+        if minutes > 0 and self.shops_on():
             self.auto_timer.start(minutes * 60_000)
 
     def first_run_tasks(self):
         if self.db.get_setting("setup_done") != "1":
             self.welcome()
-        if not self.lion_on():
+        if not self.shops_on():
             return
-        if not self.db.categories():
+        if self.lion_on() and not self.db.categories():
             self.update_categories(quiet=True, then_enrich=True)
         elif self.db.parts_to_enrich():
             self.enrich(None, quiet=True)
-        if self.auto_timer.isActive() and self.db.get_setting("lion_user"):
+        if self.auto_timer.isActive() and self.sync_accounts():
             QTimer.singleShot(4000, lambda: self.start_sync(silent=True))
 
     def set_status(self, text):
@@ -309,23 +315,33 @@ class MainWindow(QMainWindow):
             self.show_page("storage")
             self.pages["storage"].add_cabinet()
 
-    def start_sync(self, silent=False):
-        if not self.lion_on():
+    def sync_accounts(self, only=None):
+        """[(فروشنده، نام کاربری، رمز)] برای فروشگاه‌های روشنی که حساب‌شان وارد شده."""
+        out = []
+        for k in suppliers.enabled(self.db):
+            user, pwd = suppliers.creds(self.db, k)
+            if user and pwd and (only is None or k == only):
+                out.append((k, user, pwd))
+        return out
+
+    def start_sync(self, silent=False, only=None):
+        if not self.shops_on():
             if not silent:
-                toast(self, "اتصال به لیون خاموش است — در تنظیمات روشنش کنید")
+                toast(self, "هیچ فروشگاهی روشن نیست — در تنظیمات روشنش کنید")
             return
         if self.sync_worker and self.sync_worker.isRunning():
             return
-        user, pwd = self.db.get_setting("lion_user"), self.db.get_setting("lion_pass")
-        if not user or not pwd:
+        accounts = self.sync_accounts(only)
+        if not accounts:
             if not silent:
-                toast(self, "ابتدا نام کاربری و رمز لیون را در تنظیمات وارد کنید")
+                toast(self, "ابتدا نام کاربری و رمز فروشگاه را در تنظیمات وارد کنید")
                 self.show_page("settings")
             return
         if not silent:
             self.show_page("orders")
-        self.pages["orders"].set_syncing(True, "در حال اتصال به lionelectronic.ir…")
-        w = SyncWorker(user, pwd, silent, self.pages["orders"].limit_value())
+        names = "، ".join(suppliers.SHORT[k] for k, _, _ in accounts)
+        self.pages["orders"].set_syncing(True, f"در حال اتصال به {names}…")
+        w = SyncWorker(accounts, silent, self.pages["orders"].limit_value())
         w.log.connect(self.set_status)
         w.step.connect(self.pages["orders"].on_step)
         w.step.connect(lambda st, d, t, text: self.side_status.setText(text))
@@ -343,10 +359,11 @@ class MainWindow(QMainWindow):
         self.pages["orders"].set_syncing(False)
         self.data_changed()
         if error:
-            self.set_status(error)
+            self.set_status(error.replace("\n", "  ·  "))
             if not silent:
                 info(self, "خطا", error)
-            return
+            if not new_ids:
+                return
         self.set_status(f"آخرین بررسی سفارش‌ها: {datetime.now():%H:%M}" +
                         (f" — {len(new_ids)} سفارش جدید" if new_ids else ""))
         if not new_ids:
@@ -354,7 +371,7 @@ class MainWindow(QMainWindow):
                 toast(self, "سفارش جدیدی وجود ندارد")
             return
         if silent:
-            toast(self, f"{len(new_ids)} سفارش جدید از لیون دریافت شد — در صفحه‌ی سفارش‌ها تصمیم بگیرید")
+            toast(self, f"{len(new_ids)} سفارش جدید دریافت شد — در صفحه‌ی سفارش‌ها تصمیم بگیرید")
             QApplication.alert(self)
             return
         orders = [o for o in self.db.list_orders() if o["id"] in new_ids]
@@ -363,19 +380,44 @@ class MainWindow(QMainWindow):
             chosen, ignored = d.result_data
             for i in ignored:
                 self.db.set_order_state(i, ORDER_IGNORED)
-            touched = []
-            for i in chosen:
-                touched += self.db.add_order_to_stock(i)
+            touched = self.stock_orders(chosen) if chosen else []
             self.data_changed()
-            if chosen:
-                toast(self, f"{len(chosen)} سفارش ({len(touched)} قلم) وارد انبار شد — اطلاعات و عکس قطعه‌ها از سایت لیون تکمیل می‌شود")
+            if touched is None:
+                toast(self, "ورود به انبار لغو شد — از صفحه‌ی سفارش‌ها دوباره امتحان کنید")
+            elif chosen:
+                toast(self, f"{len(chosen)} سفارش ({len(touched)} قلم) وارد انبار شد — اطلاعات و عکس قطعه‌ها از سایت فروشگاه تکمیل می‌شود")
                 self.enrich(list(set(touched)), quiet=True)
+
+    def stock_orders(self, order_ids):
+        """ورود سفارش‌ها به انبار، با تطبیق اقلام با قطعه‌های موجود (جلوگیری از قطعه‌ی تکراری).
+        اگر قلمی قطعی تطبیق نخورد، پنجره‌ی بازبینی باز می‌شود. -> [part_id] یا None اگر لغو شد."""
+        from order_match import SURE, OrderMatcher
+        from ui.order_review import OrderMatchDialog
+        m = OrderMatcher(self.db)
+        rows = []
+        for oid in order_ids:
+            o = self.db.get_order(oid)
+            sup = o["supplier"] or "lion"
+            for it in self.db.order_items(oid):
+                if (it["part_number"] or "").strip():
+                    rows.append((sup, o["order_code"], it, m.match(sup, it)))
+        if any(r[3]["status"] not in SURE for r in rows):
+            d = OrderMatchDialog(self, self.db, m, rows)
+            if not d.exec():
+                return None
+            mapping = d.mapping
+        else:
+            mapping = {r[2]["id"]: r[3]["default"] for r in rows}
+        touched = []
+        for oid in order_ids:
+            touched += self.db.add_order_to_stock(oid, mapping)
+        return touched
 
     # ------------------------------------------------------------------ enrichment
     def enrich(self, part_ids=None, quiet=False, update_price=False):
-        if not self.lion_on():
+        if not self.shops_on():
             if not quiet:
-                toast(self, "تکمیل اطلاعات از لیون فقط با روشن بودن اتصال لیون (تنظیمات) کار می‌کند")
+                toast(self, "تکمیل اطلاعات فقط با روشن بودن حداقل یک فروشگاه (تنظیمات) کار می‌کند")
             return
         if self.enrich_worker and self.enrich_worker.isRunning():
             # درخواست جدید گم نشود: بعد از تمام شدن کار فعلی اجرا می‌شود
@@ -390,8 +432,8 @@ class MainWindow(QMainWindow):
             return
         if part_ids is not None and not part_ids:
             return
-        w = EnrichWorker(part_ids, update_price=update_price)
-        w.progress.connect(lambda d, t: self.side_status.setText(f"تکمیل اطلاعات قطعه‌ها از لیون: {d} از {t}") if t else None)
+        w = EnrichWorker(part_ids, update_price=update_price, keys=suppliers.enabled(self.db))
+        w.progress.connect(lambda d, t: self.side_status.setText(f"تکمیل اطلاعات قطعه‌ها از سایت فروشگاه‌ها: {d} از {t}") if t else None)
         w.done.connect(lambda n, err: self.on_enrich_done(n, err, quiet))
         w.finished.connect(self.run_enrich_queue)
         self.enrich_worker = w
@@ -400,6 +442,13 @@ class MainWindow(QMainWindow):
     def on_enrich_done(self, n, err, quiet):
         self.side_status.setText("")
         self.data_changed()
+        if err:
+            if not quiet:
+                info(self, "خطا", f"ارتباط با سایت فروشگاه ناموفق بود:\n{err}")
+        elif n and (not quiet or n > 1):
+            toast(self, f"اطلاعات {n} قطعه از سایت فروشگاه‌ها تکمیل شد")
+        elif not quiet:
+            toast(self, "قطعه‌ای برای تکمیل پیدا نشد")
 
     def run_enrich_queue(self):
         """بعد از تمام شدن واقعی رشته‌ی تکمیل (finished)، درخواست‌های صف‌شده اجرا می‌شوند."""
@@ -409,13 +458,35 @@ class MainWindow(QMainWindow):
             price = q["price"]
             self.enrich_queue = {"ids": set(), "all": False, "price": False}
             self.enrich(ids, quiet=True, update_price=price)
-        if err:
+
+    def compare_prices(self, part_ids, done=None, quiet=False):
+        """قیمت و موجودی قطعه‌ها در همه‌ی فروشگاه‌های روشن."""
+        from ui.workers import PriceCompareWorker
+        keys = suppliers.enabled(self.db)
+        if not keys:
             if not quiet:
-                info(self, "خطا", f"ارتباط با سایت لیون ناموفق بود:\n{err}")
-        elif n and (not quiet or n > 1):
-            toast(self, f"اطلاعات {n} قطعه از سایت لیون تکمیل شد")
-        elif not quiet:
-            toast(self, "قطعه‌ای برای تکمیل پیدا نشد")
+                toast(self, "هیچ فروشگاهی روشن نیست — در تنظیمات روشنش کنید")
+            return
+        if getattr(self, "compare_worker", None) and self.compare_worker.isRunning():
+            if not quiet:
+                toast(self, "مقایسه‌ی قیمت در حال انجام است…")
+            return False
+        w = PriceCompareWorker(part_ids, keys)
+        w.progress.connect(lambda i, n, m: self.side_status.setText(f"مقایسه‌ی قیمت: {i} از {n}") if n else None)
+
+        def finished(found, err):
+            self.side_status.setText("")
+            self.data_changed()
+            if err and not quiet:
+                info(self, "خطا", err)
+            elif not quiet:
+                toast(self, f"قیمت {len(part_ids)} قطعه در {len(keys)} فروشگاه بررسی شد")
+            if done:
+                done()
+        w.done.connect(finished)
+        self.compare_worker = w
+        w.start()
+        return True
 
     def match_passives(self, part_ids=None, refresh_catalog=False):
         """مقاومت/خازن/… عمومی را با محصولات لیون تطبیق می‌دهد."""

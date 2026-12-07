@@ -7,6 +7,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QCheckBox, QFileDialog, QFrame, QHBoxLayout, QLineEdit, QScrollArea, QVBoxLayout, QWidget
 
 import appinfo
+import suppliers
 from db import DB_PATH
 from ..dialogs import CategoryManagerDialog, ShortcutsDialog, create_starter_categories, line
 from ..widgets import Button, Card, PageHeader, Segment, confirm, label, toast
@@ -65,63 +66,77 @@ class SettingsPage(QWidget):
         row.addStretch(1)
         c.lay.addLayout(row)
 
-        # لیون (اختیاری)
-        c = self.card(root, "اتصال به لیون الکترونیک (اختیاری)",
-                      "اگر از lionelectronic.ir خرید می‌کنید: سفارش‌ها خودکار خوانده می‌شوند، و دسته، سازنده، پکیج، دیتاشیت، "
-                      "عکس و قیمت قطعه‌ها از سایت تکمیل می‌شود. بدون آن، برنامه کامل کار می‌کند.")
-        self.lion_on = QCheckBox("استفاده از لیون الکترونیک")
-        self.lion_on.toggled.connect(self.toggle_lion)
-        c.lay.addWidget(self.lion_on)
-        self.lion_box = QWidget()
-        lb = QVBoxLayout(self.lion_box)
+        # فروشگاه‌های آنلاین (هر کدام اختیاری)
+        c = self.card(root, "فروشگاه‌های آنلاین (اختیاری)",
+                      "از هر فروشگاهی که خرید می‌کنید روشنش کنید: سفارش‌ها خوانده می‌شوند (ورود به انبار با تأیید شما)، "
+                      "سازنده، پکیج، دیتاشیت، عکس و قیمت قطعه‌ها از سایت تکمیل می‌شود، قیمت‌ها مقایسه می‌شوند و "
+                      "لیست خرید به سبد خرید سایت اضافه می‌شود. دسته‌بندی قطعه‌ها فقط از لیون می‌آید. "
+                      "اطلاعات ورود فقط روی همین کامپیوتر ذخیره می‌شود.")
+        self.sup = {}
+        for key in suppliers.ORDER:
+            chk = QCheckBox(f"{suppliers.NAMES[key]}   ({suppliers.SITES[key]})")
+            chk.toggled.connect(lambda on, k=key: self.toggle_supplier(k, on))
+            c.lay.addWidget(chk)
+            box = QWidget()
+            lb = QVBoxLayout(box)
+            lb.setContentsMargins(24, 2, 0, 8)
+            lb.setSpacing(8)
+            user = line("", suppliers.USER_HINT[key], ltr=True)
+            pwd = line("", "رمز عبور", ltr=True)
+            pwd.setEchoMode(QLineEdit.Password)
+            show = Button("", "eye", "Icon", tip="نمایش رمز")
+            show.clicked.connect(lambda _=False, w=pwd: w.setEchoMode(
+                QLineEdit.Normal if w.echoMode() == QLineEdit.Password else QLineEdit.Password))
+            save = Button("ذخیره", "check", "Primary")
+            save.clicked.connect(lambda _=False, k=key: self.save_account(k))
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            row.addWidget(user, 1)
+            row.addWidget(pwd, 1)
+            row.addWidget(show)
+            row.addWidget(save)
+            lb.addLayout(row)
+            if key == "lion":
+                row = QHBoxLayout()
+                b1 = Button("به‌روزرسانی دسته‌بندی‌ها از سایت", "refresh")
+                b1.clicked.connect(lambda: self.app.update_categories())
+                b4 = Button("تطبیق قطعه‌های عمومی با لیون", "sparkle",
+                            tip="مقاومت، خازن، سلف، کریستال، LED و فیوزهای عمومی بر اساس مشخصات با محصولات لیون "
+                                "تطبیق داده می‌شوند؛ تطابق دقیق خودکار وصل می‌شود و بقیه برای بازبینی نمایش داده می‌شوند.")
+                b4.clicked.connect(lambda: self.app.match_passives())
+                b5 = Button("به‌روزرسانی کاتالوگ لیون و تطبیق", "refresh",
+                            tip="کاتالوگ قیمت و موجودی پسیوهای لیون دوباره خوانده می‌شود (حدود ۱ دقیقه)")
+                b5.clicked.connect(lambda: self.app.match_passives(refresh_catalog=True))
+                for b in (b1, b4, b5):
+                    row.addWidget(b)
+                row.addStretch(1)
+                lb.addLayout(row)
+            c.lay.addWidget(box)
+            self.sup[key] = (chk, box, user, pwd)
+        self.lion_on = self.sup["lion"][0]
+        self.common_box = QWidget()
+        lb = QVBoxLayout(self.common_box)
         lb.setContentsMargins(0, 8, 0, 0)
         lb.setSpacing(10)
-        lb.addWidget(label("حساب کاربری (برای خواندن سفارش‌ها و سبد خرید) — فقط روی همین کامپیوتر ذخیره می‌شود.", "StatTitle"))
-        self.user = line("", "نام کاربری", ltr=True)
-        self.pwd = line("", "رمز عبور", ltr=True)
-        self.pwd.setEchoMode(QLineEdit.Password)
-        show = Button("", "eye", "Icon", tip="نمایش رمز")
-        show.clicked.connect(lambda: self.pwd.setEchoMode(
-            QLineEdit.Normal if self.pwd.echoMode() == QLineEdit.Password else QLineEdit.Password))
-        save = Button("ذخیره", "check", "Primary")
-        save.clicked.connect(self.save_account)
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        row.addWidget(self.user, 1)
-        row.addWidget(self.pwd, 1)
-        row.addWidget(show)
-        row.addWidget(save)
-        lb.addLayout(row)
-        lb.addWidget(label("بررسی خودکار سفارش‌های جدید — ورود به انبار همیشه با تأیید شماست.", "StatTitle"))
+        lb.addWidget(label("بررسی خودکار سفارش‌های جدید (همه‌ی فروشگاه‌های روشن) — ورود به انبار همیشه با تأیید شماست.",
+                           "StatTitle"))
         self.interval = Segment(INTERVALS, self.db.get_setting("auto_minutes", "30"))
         self.interval.changed.connect(self.save_interval)
         lb.addWidget(self.interval, 0, alignment=Qt.AlignRight)
-        lb.addWidget(label("اطلاعات قطعه‌ها از سایت", "StatTitle"))
+        lb.addWidget(label("اطلاعات قطعه‌ها از سایت فروشگاه‌ها", "StatTitle"))
         row = QHBoxLayout()
-        b1 = Button("به‌روزرسانی دسته‌بندی‌ها از سایت", "refresh")
-        b1.clicked.connect(lambda: self.app.update_categories())
         b2 = Button("تکمیل اطلاعات قطعه‌های ناقص", "sparkle")
         b2.clicked.connect(lambda: self.app.enrich(None))
-        b3 = Button("به‌روزرسانی همه + قیمت‌ها", "sparkle", tip="اطلاعات و قیمت ۱ عددِ همه‌ی قطعه‌ها از سایت لیون")
+        b3 = Button("به‌روزرسانی همه + قیمت‌ها", "sparkle", tip="اطلاعات و قیمت ۱ عددِ همه‌ی قطعه‌ها از سایت فروشگاه‌ها")
         b3.clicked.connect(lambda: self.app.enrich([p["id"] for p in self.db.list_parts()], update_price=True))
-        for b in (b1, b2, b3):
+        b6 = Button("مقایسه‌ی قیمت همه‌ی قطعه‌ها", "sparkle",
+                    tip="قیمت و موجودی همه‌ی قطعه‌ها در فروشگاه‌های روشن (چند دقیقه طول می‌کشد)")
+        b6.clicked.connect(lambda: self.app.compare_prices([p["id"] for p in self.db.list_parts()]))
+        for b in (b2, b3, b6):
             row.addWidget(b)
         row.addStretch(1)
         lb.addLayout(row)
-        lb.addWidget(label("مقاومت، خازن، سلف، کریستال، LED و فیوزهای عمومی بر اساس مشخصات (مقدار، پکیج، تلرانس، "
-                           "ولتاژ) با محصولات لیون تطبیق داده می‌شوند. تطابق دقیق خودکار وصل می‌شود؛ بقیه برای "
-                           "بازبینی نمایش داده می‌شوند.", "Muted", wrap=True))
-        row2 = QHBoxLayout()
-        b4 = Button("تطبیق قطعه‌های عمومی با لیون", "sparkle")
-        b4.clicked.connect(lambda: self.app.match_passives())
-        b5 = Button("به‌روزرسانی کاتالوگ لیون و تطبیق", "refresh",
-                    tip="کاتالوگ قیمت و موجودی پسیوهای لیون دوباره خوانده می‌شود (حدود ۱ دقیقه)")
-        b5.clicked.connect(lambda: self.app.match_passives(refresh_catalog=True))
-        row2.addWidget(b4)
-        row2.addWidget(b5)
-        row2.addStretch(1)
-        lb.addLayout(row2)
-        c.lay.addWidget(self.lion_box)
+        c.lay.addWidget(self.common_box)
 
         # اطلاعات و پشتیبان
         c = self.card(root, "اطلاعات و پشتیبان‌گیری",
@@ -171,13 +186,16 @@ class SettingsPage(QWidget):
     def load_values(self):
         self.shop.setText(self.db.get_setting("shop_name"))
         self.theme.set(self.db.get_setting("theme", "system"))
-        self.user.setText(self.db.get_setting("lion_user"))
-        self.pwd.setText(self.db.get_setting("lion_pass"))
         self.interval.set(self.db.get_setting("auto_minutes", "30"))
-        self.lion_on.blockSignals(True)
-        self.lion_on.setChecked(appinfo.lion_enabled(self.db))
-        self.lion_on.blockSignals(False)
-        self.lion_box.setVisible(self.lion_on.isChecked())
+        for key, (chk, box, user, pwd) in self.sup.items():
+            u, pw = suppliers.creds(self.db, key)
+            user.setText(u)
+            pwd.setText(pw)
+            chk.blockSignals(True)
+            chk.setChecked(suppliers.is_enabled(self.db, key))
+            chk.blockSignals(False)
+            box.setVisible(chk.isChecked())
+        self.common_box.setVisible(bool(suppliers.enabled(self.db)))
 
     def refresh(self):
         cats = self.db.categories()
@@ -200,18 +218,24 @@ class SettingsPage(QWidget):
         self.app.data_changed()
         toast(self, "دسته‌های پایه اضافه شد — در «مدیریت دسته‌بندی‌ها» قابل ویرایش است")
 
-    def toggle_lion(self, on):
-        self.db.set_setting("lion_enabled", "1" if on else "0")
-        self.lion_box.setVisible(on)
+    def toggle_supplier(self, key, on):
+        self.db.set_setting(f"{key}_enabled", "1" if on else "0")
+        self.sup[key][1].setVisible(on)
+        self.common_box.setVisible(bool(suppliers.enabled(self.db)))
         self.app.apply_lion_visibility()
-        toast(self, "اتصال به لیون روشن شد — نام کاربری و رمز را وارد کنید" if on else "اتصال به لیون خاموش شد")
-        if on and not self.db.categories():
+        name = suppliers.NAMES[key]
+        toast(self, f"اتصال به {name} روشن شد — نام کاربری و رمز را وارد کنید" if on else f"اتصال به {name} خاموش شد")
+        if on and key == "lion" and not self.db.categories():
             self.app.update_categories(quiet=True)
 
-    def save_account(self):
-        self.db.set_setting("lion_user", self.user.text().strip())
-        self.db.set_setting("lion_pass", self.pwd.text())
-        toast(self, "اطلاعات حساب ذخیره شد")
+    def toggle_lion(self, on):
+        self.lion_on.setChecked(on)
+
+    def save_account(self, key="lion"):
+        _, _, user, pwd = self.sup[key]
+        self.db.set_setting(f"{key}_user", user.text().strip())
+        self.db.set_setting(f"{key}_pass", pwd.text())
+        toast(self, f"اطلاعات حساب {suppliers.NAMES[key]} ذخیره شد")
 
     def save_interval(self, v):
         self.db.set_setting("auto_minutes", v)
